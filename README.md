@@ -1,58 +1,61 @@
 # colab-headless-webgl-gpu-fix
 
-**Fix silent CPU fallback (`llvmpipe` / `SwiftShader`) when running Headless Chromium / Playwright / Puppeteer / Three.js on Google Colab NVIDIA GPUs.**
+[English](README.md) | [简体中文](README.zh-CN.md)
 
-在 Google Colab GPU 实例（T4 / L4 / A100）上跑 Headless Chromium / Playwright / Three.js 渲染视频时，99% 的人以为自己用上了 GPU，其实在**白烧 Compute Units 跑 CPU 软渲染**。本仓库记录这个隐蔽大坑的根因、一键修复脚本与校验探针。
+Fix silent CPU software fallback (`llvmpipe` / `SwiftShader`) when running Headless Chromium, Playwright, Puppeteer, or Three.js on Google Colab NVIDIA GPU runtimes.
 
 ---
 
-## The Trap / 踩坑现象
+## The Problem
 
-On Google Colab GPU runtimes (tested on Ubuntu 24.04 + NVIDIA Tesla T4, driver `580.82.07`):
-- `nvidia-smi` sees the GPU normally (`Tesla T4 15360 MiB`).
-- `ffmpeg` sees `h264_nvenc` normally.
-- **HOWEVER**, when you launch Headless Chromium / Playwright with `--enable-webgl` / `--use-gl=egl` / `--use-angle=gl-egl`, WebGL **silently falls back to CPU software rendering** (`Mesa llvmpipe` or `Google SwiftShader`)!
+On Google Colab GPU runtimes (tested on Ubuntu 24.04 with NVIDIA Tesla T4, driver `580.82.07`):
 
-### Root Cause / 根本原因
+- `nvidia-smi` detects the GPU normally.
+- `ffmpeg` detects `h264_nvenc` normally.
+- **However**, Headless Chromium / Playwright launched with `--enable-webgl`, `--use-gl=egl`, or `--use-angle=gl-egl` **silently falls back to CPU software rendering** (`Mesa llvmpipe` or `Google SwiftShader`), burning your Colab Compute Units while the GPU sits idle at 0%.
 
-Colab mounts the host NVIDIA graphics libraries at `/usr/lib64-nvidia/`:
+### Root Cause
+
+Colab mounts the host NVIDIA graphics libraries under `/usr/lib64-nvidia/`:
+
 - `/usr/lib64-nvidia/libEGL_nvidia.so.0`
 - `/usr/lib64-nvidia/libGLX_nvidia.so.0`
 
-**But the container ships WITHOUT:**
-1. `/usr/lib64-nvidia` registered in `ldconfig`,
-2. `/usr/share/glvnd/egl_vendor.d/10_nvidia.json` (only `50_mesa.json` exists!),
+But the container omits:
+
+1. `/usr/lib64-nvidia` in `ldconfig`,
+2. `/usr/share/glvnd/egl_vendor.d/10_nvidia.json` (only `50_mesa.json` is present),
 3. `/usr/share/vulkan/icd.d/nvidia_icd.json`.
 
-As a result, `libglvnd` only discovers Mesa (`50_mesa.json`), so Chromium ANGLE picks `llvmpipe` or `SwiftShader` on the 2-core CPU while the Tesla T4 sits at **0% utilization** burning your Colab Compute Units!
+Because `libglvnd` only sees `50_mesa.json`, Chromium ANGLE initializes Mesa `llvmpipe` or `SwiftShader` on the CPU instead of the attached NVIDIA GPU.
 
 ---
 
-## Real Benchmark (1080×1920 Three.js Full-Page Render + JPEG Screenshot)
+## Benchmark (1080×1920 Three.js Render + JPEG Capture)
 
-Tested on the exact same Google Colab **Tesla T4** runtime (`1080×1920` Three.js scene with shadows + 450 instanced meshes + DOM HUD):
+Measured on the same Google Colab **Tesla T4** runtime (full 1080×1920 Three.js scene with shadows, 450 instanced meshes, and DOM overlays):
 
-| Configuration | WebGL `UNMASKED_RENDERER_WEBGL` | Avg Frame Time | FPS (1 worker) |
+| Setup | `UNMASKED_RENDERER_WEBGL` | Avg Frame Time | Throughput (1 worker) |
 |---|---|---:|---:|
 | Local 2-vCPU (no GPU, SwiftShader) | `SwiftShader Device` | `4162.0 ms` | `0.24 fps` |
-| Colab T4 **BEFORE fix** (`--use-angle=vulkan`) | `SwiftShader Device` (CPU!) | `1625.4 ms` | `0.6 fps` |
-| Colab T4 **BEFORE fix** (`--use-gl=egl`) | `SwiftShader Device` (CPU!) | `1103.5 ms` | `0.9 fps` |
-| Colab T4 **BEFORE fix** (`--use-angle=gl-egl`) | `Mesa llvmpipe` (CPU!) | `405.0 ms` | `2.5 fps` |
-| **Colab T4 AFTER fix (`--use-angle=gl-egl`)** | **`ANGLE (NVIDIA Corporation, Tesla T4/PCIe/SSE2, OpenGL ES 3.2)`** | **`60.8 ms`** | **`16.4 fps`** |
+| Colab T4 **before fix** (`--use-angle=vulkan`) | `SwiftShader Device` (CPU) | `1625.4 ms` | `0.6 fps` |
+| Colab T4 **before fix** (`--use-gl=egl`) | `SwiftShader Device` (CPU) | `1103.5 ms` | `0.9 fps` |
+| Colab T4 **before fix** (`--use-angle=gl-egl`) | `Mesa llvmpipe` (CPU) | `405.0 ms` | `2.5 fps` |
+| **Colab T4 after fix (`--use-angle=gl-egl`)** | **`ANGLE (NVIDIA Corporation, Tesla T4/PCIe/SSE2, OpenGL ES 3.2)`** | **`60.8 ms`** | **`16.4 fps`** |
 
-> Combined with 3 parallel Playwright workers + `ffmpeg -c:v h264_nvenc`, a full 88s 1080p30 animation drops from **~3 hours on CPU** to **~1 minute on T4** (~68× single-worker speedup vs SwiftShader).
+With 3 parallel Playwright workers and `ffmpeg -c:v h264_nvenc`, rendering two full 88.4s 1080p@30fps videos (5,308 frames total) completed in under 6 minutes using only `0.29` Colab Compute Units (~68× faster per worker than SwiftShader).
 
 ---
 
-## One-Click Fix / 一键修复
+## Quick Fix
 
-Run `enable_colab_nvidia_webgl.py` once on your Colab GPU runtime:
+Run the registration script once on your Colab GPU runtime:
 
 ```bash
 python3 enable_colab_nvidia_webgl.py
 ```
 
-Or copy-paste the core fix directly into your Colab script/notebook:
+Or run the snippet directly inside a notebook/script:
 
 ```python
 import json, os, subprocess
@@ -60,9 +63,9 @@ import json, os, subprocess
 # 1. Register /usr/lib64-nvidia in ldconfig
 with open("/etc/ld.so.conf.d/nvidia-colab.conf", "w") as f:
     f.write("/usr/lib64-nvidia\n")
-subprocess.run("ldconfig", shell=True, check=True)
+subprocess.run(["ldconfig"], check=True)
 
-# 2. Register NVIDIA EGL vendor ICD (priority 10 beats 50_mesa.json)
+# 2. Register NVIDIA EGL ICD (priority 10 overrides 50_mesa.json)
 os.makedirs("/usr/share/glvnd/egl_vendor.d", exist_ok=True)
 with open("/usr/share/glvnd/egl_vendor.d/10_nvidia.json", "w") as f:
     json.dump(
@@ -84,7 +87,7 @@ with open("/usr/share/vulkan/icd.d/nvidia_icd.json", "w") as f:
     )
 ```
 
-### Required Playwright / Chromium Launch Flags
+### Playwright / Chromium Launch Flags
 
 ```python
 import os
@@ -106,19 +109,26 @@ with sync_playwright() as p:
     ...
 ```
 
-> **Note for Colab notebooks / IPython kernels:** `sync_playwright()` raises `Sync API inside the asyncio loop` if called directly inside a Jupyter/IPython cell. Always spawn your Playwright render script as a clean subprocess (`subprocess.Popen([sys.executable, "-u", "render.py"], ...)`), or use `async_playwright()`.
+> **Tip for Jupyter / Colab cells:** `sync_playwright()` fails inside an active IPython asyncio loop. Run your rendering script in a clean subprocess (`subprocess.Popen([sys.executable, "-u", "render.py"])`) or use `async_playwright()`.
 
 ---
 
-## Verify Before Burning CU / 渲染前强制校验
+## Verify Before Rendering
 
-Run `probe_colab_webgl.py` before any batch render job. It inspects `WEBGL_debug_renderer_info` and exits non-zero if Chromium silently fell back to `SwiftShader` or `llvmpipe`:
+Always verify hardware acceleration before starting long batch renders so you never waste Compute Units:
 
 ```bash
 python3 probe_colab_webgl.py
 ```
 
-Expected output:
+The script exits with code `0` only if `UNMASKED_RENDERER_WEBGL` reports a real NVIDIA GPU, and exits with code `2` if it detects `llvmpipe` or `SwiftShader`.
+
 ```text
+Vendor:   Google Inc. (NVIDIA Corporation)
+Renderer: ANGLE (NVIDIA Corporation, Tesla T4/PCIe/SSE2, OpenGL ES 3.2)
 [OK] Hardware GPU active: ANGLE (NVIDIA Corporation, Tesla T4/PCIe/SSE2, OpenGL ES 3.2)
 ```
+
+## License
+
+MIT
